@@ -20,13 +20,16 @@ import {
 // Config
 // =====================================================================
 const FACTORY_ADDRESS = '0xa0508683199a7206c5f47857F5056C12DE938C99' as Address;
-const GUARDIAN_ADDRESS = '0x69D0B674C889Cb9977eDf5771aAC538B6c3D26b1' as Address;
+const GUARDIAN_ADDRESS = '0xD0C2a4f7482D0f128C0e6d4a4BAa78490dB34F84' as Address;
 const RP_ID = window.location.hostname;
 const BASE_SEPOLIA_HEX = '0x14a34';
 const apiKey = import.meta.env.VITE_PIMLICO_API_KEY as string;
 const pimlicoUrl = `https://api.pimlico.io/v2/${baseSepolia.id}/rpc?apikey=${apiKey}`;
 const entryPoint = { abi: entryPoint07Abi, address: entryPoint07Address, version: '0.7' as const };
-const publicClient = createPublicClient({ chain: baseSepolia, transport: http() });
+// Optional: VITE_RPC_URL = a dedicated Base Sepolia RPC (the public one can rate-limit a demo)
+const publicClient = createPublicClient({ chain: baseSepolia, transport: http(import.meta.env.VITE_RPC_URL || undefined) });
+// Optional: VITE_SPONSORSHIP_POLICY_ID = a Pimlico sponsorship policy (spending caps)
+const SPONSORSHIP_POLICY_ID = import.meta.env.VITE_SPONSORSHIP_POLICY_ID as string | undefined;
 const pimlicoClient = createPimlicoClient({
   chain: baseSepolia,
   transport: http(pimlicoUrl),
@@ -62,6 +65,11 @@ const guardianAbi = [{
 const passkeysAbi = [{
   name: 'passkeys', type: 'function', stateMutability: 'view',
   inputs: [{ name: '', type: 'uint256' }], outputs: [{ name: '', type: 'uint256' }],
+}] as const;
+
+const guardianReadAbi = [{
+  name: 'guardian', type: 'function', stateMutability: 'view',
+  inputs: [], outputs: [{ name: '', type: 'address' }],
 }] as const;
 
 const sigAbi = [
@@ -376,6 +384,7 @@ export default function App() {
 
     const client = createSmartAccountClient({
       account, chain: baseSepolia, bundlerTransport: http(pimlicoUrl), paymaster: pimlicoClient,
+      paymasterContext: SPONSORSHIP_POLICY_ID ? { sponsorshipPolicyId: SPONSORSHIP_POLICY_ID } : undefined,
       userOperation: { estimateFeesPerGas: async () => (await pimlicoClient.getUserOperationGasPrice()).fast },
     });
 
@@ -407,7 +416,20 @@ export default function App() {
 
   const connectToExistingWallet = () => run('connect', setConnectNotice, async (say) => {
     if (!isAddress(existingAddress)) throw new Error('Enter a valid wallet address (0x…).');
-    
+
+    // A MetaMask transaction to an address with no wallet "succeeds" but changes nothing, so check first
+    say('Checking the wallet…');
+    const code = await publicClient.getCode({ address: existingAddress });
+    if (!code || code === '0x') {
+      throw new Error('No wallet exists at this address yet. A wallet is created by its first transaction, so make one from the original browser first (use "Test signing").');
+    }
+    const onChainGuardian = await publicClient.readContract({
+      address: existingAddress, abi: guardianReadAbi, functionName: 'guardian',
+    });
+    if (onChainGuardian.toLowerCase() !== GUARDIAN_ADDRESS.toLowerCase()) {
+      throw new Error('This wallet has a different Guardian, so this app cannot add a device to it.');
+    }
+
     say('Creating a passkey for this device…');
     const c = await createCredential('this');
     
