@@ -96,6 +96,7 @@ async function toPasskeyAccount(opts: {
   initial: { x: bigint; y: bigint };
   address: Address;
   credentialId: string;
+  transports?: string[];
   onStatus?: (s: string) => void;
 }) {
   const { ownerX, initial, address, credentialId } = opts;
@@ -107,7 +108,11 @@ async function toPasskeyAccount(opts: {
         challenge: new Uint8Array(hexToBytes(hash)),
         rpId: RP_ID,
         userVerification: 'required',
-        allowCredentials: [{ type: 'public-key', id: new Uint8Array(b64uToBytes(credentialId)) }],
+        allowCredentials: [{
+          type: 'public-key',
+          id: new Uint8Array(b64uToBytes(credentialId)),
+          transports: opts.transports as AuthenticatorTransport[] | undefined, // e.g. 'hybrid' = phone via QR
+        }],
       },
     })) as PublicKeyCredential;
 
@@ -169,7 +174,7 @@ async function toPasskeyAccount(opts: {
 // =====================================================================
 // Storage
 // =====================================================================
-type Device = { credId: string; label: string; x: string; y: string; addedAt: string };
+type Device = { credId: string; label: string; x: string; y: string; addedAt: string; transports?: string[] };
 type Stored = { address: Address; initial: { x: string; y: string }; devices: Device[] };
 const STORAGE_KEY = 'passkeyWallet.v2';
 
@@ -230,7 +235,8 @@ async function createCredential(where: 'this' | 'other') {
   const point = pointFromSpki(bytesToB64u(new Uint8Array(spki)));
   if (!isOnP256(point.x, point.y)) throw new Error('The extracted public key is not on the P-256 curve.');
   
-  return { credId: credential.id, x: point.x, y: point.y };
+  const transports = (credential.response as AuthenticatorAttestationResponse).getTransports?.() ?? [];
+  return { credId: credential.id, x: point.x, y: point.y, transports };
 }
 
 async function connectGuardian(): Promise<Address> {
@@ -379,6 +385,7 @@ export default function App() {
       initial: { x: BigInt(stored.initial.x), y: BigInt(stored.initial.y) },
       address: stored.address,
       credentialId: d.credId,
+      transports: d.transports,
       onStatus: say,
     });
 
@@ -407,7 +414,7 @@ export default function App() {
 
     const s: Stored = {
       address, initial: { x: c.x.toString(), y: c.y.toString() },
-      devices: [{ credId: c.credId, label: 'Primary device', x: c.x.toString(), y: c.y.toString(), addedAt: new Date().toISOString() }],
+      devices: [{ credId: c.credId, label: 'Primary device', x: c.x.toString(), y: c.y.toString(), addedAt: new Date().toISOString(), transports: c.transports }],
     };
     persist(s);
     await refresh(s);
@@ -443,7 +450,7 @@ export default function App() {
     const s: Stored = {
       address: existingAddress as Address,
       initial: { x: c.x.toString(), y: c.y.toString() },
-      devices: [{ credId: c.credId, label: 'Recovered device', x: c.x.toString(), y: c.y.toString(), addedAt: new Date().toISOString() }],
+      devices: [{ credId: c.credId, label: 'Recovered device', x: c.x.toString(), y: c.y.toString(), addedAt: new Date().toISOString(), transports: c.transports }],
     };
     persist(s);
     await refresh(s);
@@ -476,7 +483,7 @@ export default function App() {
     
     const device: Device = {
       credId: c.credId, label: newLabel.trim() || `Device ${stored.devices.length + 1}`,
-      x: c.x.toString(), y: c.y.toString(), addedAt: new Date().toISOString(),
+      x: c.x.toString(), y: c.y.toString(), addedAt: new Date().toISOString(), transports: c.transports,
     };
     const next = { ...stored, devices: [...stored.devices, device] };
     persist(next);
