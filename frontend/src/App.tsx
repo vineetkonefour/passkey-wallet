@@ -20,7 +20,9 @@ import {
 // Config
 // =====================================================================
 const FACTORY_ADDRESS = '0xa0508683199a7206c5f47857F5056C12DE938C99' as Address;
-const GUARDIAN_ADDRESS = '0xD0C2a4f7482D0f128C0e6d4a4BAa78490dB34F84' as Address;
+// Migration only: wallets saved by an older version of this app were all created with this Guardian.
+// New wallets use the creator's own MetaMask account (see createWallet). Safe to delete once old test wallets are gone.
+const LEGACY_GUARDIAN_ADDRESS = '0xD0C2a4f7482D0f128C0e6d4a4BAa78490dB34F84' as Address;
 const RP_ID = window.location.hostname;
 const BASE_SEPOLIA_HEX = '0x14a34';
 const apiKey = import.meta.env.VITE_PIMLICO_API_KEY as string;
@@ -94,12 +96,13 @@ function encodePasskeySignature(authData: Hex, clientDataJSON: string, r: bigint
 async function toPasskeyAccount(opts: {
   ownerX: bigint;
   initial: { x: bigint; y: bigint };
+  guardian: Address; // this wallet's recovery account (part of its address)
   address: Address;
   credentialId: string;
   transports?: string[];
   onStatus?: (s: string) => void;
 }) {
-  const { ownerX, initial, address, credentialId } = opts;
+  const { ownerX, initial, guardian, address, credentialId } = opts;
 
   async function signHash(hash: Hex): Promise<Hex> {
     opts.onStatus?.('Approve with your passkey…');
@@ -138,7 +141,7 @@ async function toPasskeyAccount(opts: {
         factory: FACTORY_ADDRESS,
         factoryData: encodeFunctionData({
           abi: factoryAbi, functionName: 'createAccount',
-          args: [[initial.x], [initial.y], GUARDIAN_ADDRESS, 0n],
+          args: [[initial.x], [initial.y], guardian, 0n],
         }),
       };
     },
@@ -175,13 +178,20 @@ async function toPasskeyAccount(opts: {
 // Storage
 // =====================================================================
 type Device = { credId: string; label: string; x: string; y: string; addedAt: string; transports?: string[] };
-type Stored = { address: Address; initial: { x: string; y: string }; devices: Device[] };
+type Stored = { address: Address; guardian: Address; initial: { x: string; y: string }; devices: Device[] };
 const STORAGE_KEY = 'passkeyWallet.v2';
 
 function loadStored(): Stored | null {
   try {
     const raw = localStorage.getItem(STORAGE_KEY);
-    if (raw) return JSON.parse(raw) as Stored;
+    if (raw) {
+      const parsed = JSON.parse(raw) as Omit<Stored, 'guardian'> & { guardian?: Address };
+      if (parsed.guardian) return parsed as Stored;
+      // Saved before per-wallet Guardians existed: those wallets used the legacy constant
+      const upgraded: Stored = { ...parsed, guardian: LEGACY_GUARDIAN_ADDRESS };
+      localStorage.setItem(STORAGE_KEY, JSON.stringify(upgraded));
+      return upgraded;
+    }
     
     // Migration from old keys
     const primary = JSON.parse(localStorage.getItem('passkeyWallet') || 'null');
@@ -201,7 +211,7 @@ function loadStored(): Stored | null {
       });
     }
     
-    const migrated: Stored = { address: primary.address, initial: { x: String(primary.x), y: String(primary.y) }, devices };
+    const migrated: Stored = { address: primary.address, guardian: LEGACY_GUARDIAN_ADDRESS, initial: { x: String(primary.x), y: String(primary.y) }, devices };
     localStorage.setItem(STORAGE_KEY, JSON.stringify(migrated));
     return migrated;
   } catch (e) {
@@ -239,7 +249,8 @@ async function createCredential(where: 'this' | 'other') {
   return { credId: credential.id, x: point.x, y: point.y, transports };
 }
 
-async function connectGuardian(): Promise<Address> {
+/** Switches MetaMask to Base Sepolia and returns the currently selected account. */
+async function connectMetaMask(): Promise<Address> {
   const eth = (window as any).ethereum;
   if (!eth) throw new Error('MetaMask was not found in this browser.');
   
@@ -258,15 +269,21 @@ async function connectGuardian(): Promise<Address> {
   }
   
   const [account] = await eth.request({ method: 'eth_requestAccounts' });
-  if (!account || account.toLowerCase() !== GUARDIAN_ADDRESS.toLowerCase()) {
-    throw new Error(`Select the Guardian account in MetaMask (${shortAddr(GUARDIAN_ADDRESS)}).`);
-  }
-  
+  if (!account) throw new Error('No MetaMask account is available.');
   return account as Address;
 }
 
-async function guardianCall(to: Address, data: Hex) {
-  const from = await connectGuardian();
+/** Same, but the selected account must be this wallet's recovery account (Guardian). */
+async function connectGuardian(expected: Address): Promise<Address> {
+  const account = await connectMetaMask();
+  if (account.toLowerCase() !== expected.toLowerCase()) {
+    throw new Error(`Select this wallet's recovery account in MetaMask (${shortAddr(expected)}).`);
+  }
+  return account;
+}
+
+async function guardianCall(to: Address, data: Hex, guardian: Address) {
+  const from = await connectGuardian(guardian);
   const hash = (await (window as any).ethereum.request({
     method: 'eth_sendTransaction', params: [{ from, to, data }],
   })) as Hex;
@@ -383,6 +400,7 @@ export default function App() {
     const account = await toPasskeyAccount({
       ownerX: BigInt(d.x),
       initial: { x: BigInt(stored.initial.x), y: BigInt(stored.initial.y) },
+      guardian: stored.guardian,
       address: stored.address,
       credentialId: d.credId,
       transports: d.transports,
@@ -405,15 +423,18 @@ export default function App() {
 
   // ----- actions -----
   const createWallet = () => run('create', setWalletNotice, async (say) => {
+    // Your own MetaMask account becomes this wallet's recovery account. The app owner holds no keys.
+    say('Connect the MetaMask account you want to use for recovery…');
+    const guardian = await connectMetaMask();
     say('Creating your passkey…');
     const c = await createCredential('this');
     const address = (await publicClient.readContract({
       address: FACTORY_ADDRESS, abi: factoryAbi, functionName: 'getAddress',
-      args: [[c.x], [c.y], GUARDIAN_ADDRESS, 0n],
+      args: [[c.x], [c.y], guardian, 0n],
     })) as Address;
 
     const s: Stored = {
-      address, initial: { x: c.x.toString(), y: c.y.toString() },
+      address, guardian, initial: { x: c.x.toString(), y: c.y.toString() },
       devices: [{ credId: c.credId, label: 'Primary device', x: c.x.toString(), y: c.y.toString(), addedAt: new Date().toISOString(), transports: c.transports }],
     };
     persist(s);
@@ -433,9 +454,9 @@ export default function App() {
     const onChainGuardian = await publicClient.readContract({
       address: existingAddress, abi: guardianReadAbi, functionName: 'guardian',
     });
-    if (onChainGuardian.toLowerCase() !== GUARDIAN_ADDRESS.toLowerCase()) {
-      throw new Error('This wallet has a different Guardian, so this app cannot add a device to it.');
-    }
+
+    say(`Select the recovery account in MetaMask (${shortAddr(onChainGuardian)})…`);
+    await connectGuardian(onChainGuardian); // fail early, before creating a passkey
 
     say('Creating a passkey for this device…');
     const c = await createCredential('this');
@@ -443,12 +464,13 @@ export default function App() {
     say('Passkey created. Now authorize it with the Guardian…');
     await guardianCall(existingAddress as Address, encodeFunctionData({
       abi: guardianAbi, functionName: 'addPasskey', args: [c.x, c.y],
-    }));
+    }), onChainGuardian);
     
     // We don't know the initial key, so we use the new device's key as initial
     // This works because the wallet is already deployed
     const s: Stored = {
       address: existingAddress as Address,
+      guardian: onChainGuardian,
       initial: { x: c.x.toString(), y: c.y.toString() },
       devices: [{ credId: c.credId, label: 'Recovered device', x: c.x.toString(), y: c.y.toString(), addedAt: new Date().toISOString(), transports: c.transports }],
     };
@@ -495,8 +517,8 @@ export default function App() {
   const authorizeDevice = (d: Device) => run(`auth:${d.credId}`, setDeviceNotice, async (say) => {
     if (!stored) return;
     if (!deployed) throw new Error('Send one transaction first. The wallet is created on its first transaction.');
-    say('Confirm in MetaMask (Guardian account)…');
-    await guardianCall(stored.address, encodeFunctionData({ abi: guardianAbi, functionName: 'addPasskey', args: [BigInt(d.x), BigInt(d.y)] }));
+    say('Confirm in MetaMask (your recovery account)…');
+    await guardianCall(stored.address, encodeFunctionData({ abi: guardianAbi, functionName: 'addPasskey', args: [BigInt(d.x), BigInt(d.y)] }), stored.guardian);
     await refresh();
     return `"${d.label}" is now authorized.`;
   });
@@ -506,8 +528,8 @@ export default function App() {
     const x = parseCoordinate(xInput);
     if (!deployed) throw new Error('The wallet is not created yet.');
     if (!window.confirm('Remove this passkey?\n\nThe Guardian must approve. If it is your only active passkey you will lose access.')) return;
-    say('Confirm in MetaMask (Guardian account)…');
-    await guardianCall(stored.address, encodeFunctionData({ abi: guardianAbi, functionName: 'removePasskey', args: [x] }));
+    say('Confirm in MetaMask (your recovery account)…');
+    await guardianCall(stored.address, encodeFunctionData({ abi: guardianAbi, functionName: 'removePasskey', args: [x] }), stored.guardian);
     const next = { ...stored, devices: stored.devices.filter((d) => BigInt(d.x) !== x) };
     persist(next);
     await refresh(next);
@@ -533,7 +555,8 @@ export default function App() {
         <>
           <div style={{ ...ui.card, textAlign: 'center', padding: '3rem 1.5rem' }}>
             <h3 style={ui.h3}>Create a new wallet</h3>
-            <p style={ui.muted}>Your device creates a passkey and the wallet address is derived from it.</p>
+            <p style={ui.muted}>Your device creates a passkey. The MetaMask account you connect becomes your recovery account.</p>
+            <p style={{ ...ui.muted, color: '#b45309' }}>Keep that MetaMask account safe: it can add devices to this wallet. No one else, including the app's developer, has access.</p>
             <button onClick={createWallet} disabled={!!busy} style={btn('primary', !!busy)}>Create wallet with a passkey</button>
             <NoticeBox n={walletNotice} />
           </div>
@@ -572,6 +595,7 @@ export default function App() {
               <button onClick={() => navigator.clipboard.writeText(stored.address)} style={btn('secondary', false, true)}>Copy address</button>
               <a href={`https://sepolia.basescan.org/address/${stored.address}`} target="_blank" rel="noreferrer" style={{ ...btn('secondary', false, true), textDecoration: 'none' }}>View on BaseScan</a>
             </div>
+            <p style={{ ...ui.muted, marginBottom: 4 }}>Recovery account: <code>{shortAddr(stored.guardian)}</code></p>
             <p style={{ ...ui.muted, marginBottom: 0 }}>
               {deployed
                 ? 'Wallet is live on Base Sepolia.'
@@ -607,7 +631,7 @@ export default function App() {
           {/* 3. Devices */}
           <div style={ui.card}>
             <h3 style={{ ...ui.h3, marginBottom: 4 }}>Devices</h3>
-            <p style={{ ...ui.muted, marginTop: 0 }}>Each device holds its own passkey. Only the Guardian can add or remove devices.</p>
+            <p style={{ ...ui.muted, marginTop: 0 }}>Each device holds its own passkey. Only your recovery account (MetaMask) can add or remove devices.</p>
             {stored.devices.map((d) => {
               const isActive = !!active[d.credId];
               return (
