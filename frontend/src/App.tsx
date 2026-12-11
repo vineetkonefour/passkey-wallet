@@ -477,6 +477,7 @@ export default function App() {
     persist(s);
     await refresh(s);
     setExistingAddress('');
+    setWalletNotice({ kind: 'ok', text: 'Connected. This device is now authorized for this wallet.' });
     return 'Connected! You can now use this device to access the wallet.';
   });
 
@@ -542,6 +543,8 @@ export default function App() {
     ['passkeyWallet', 'devices', 'recoveryDevice'].forEach((k) => localStorage.removeItem(k));
     persist(null);
     setBalance('0'); setDeployed(false); setActive({}); setLastTx('');
+    // Clear old messages so a stale "Wallet created" does not show on the next wallet
+    setWalletNotice(null); setSendNotice(null); setDeviceNotice(null); setConnectNotice(null);
   };
 
   const activeDevices = stored?.devices.filter((d) => active[d.credId]) ?? [];
